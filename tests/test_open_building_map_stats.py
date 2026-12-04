@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path
 
 import geopandas as gpd  # type: ignore[import-untyped]
@@ -6,12 +7,14 @@ import numpy.typing as npt
 import pandas as pd  # type: ignore[import-untyped]
 import pyproj
 import pytest
+import rasterra as rt
 import shapely  # type: ignore[import-untyped]
 import shapely.affinity  # type: ignore[import-untyped]
 from affine import Affine  # type: ignore[import-untyped]
 
 from rra_population_covariates import constants as pcc
-from rra_population_covariates.data import CovariateData
+from rra_population_covariates.data import CovariateData, RawCovariateData
+from rra_population_covariates.process.open_building_map import quadkey_bounds
 from rra_population_covariates.process.open_building_map_stats import (
     BlockGrid,
     FootprintBatch,
@@ -23,9 +26,12 @@ from rra_population_covariates.process.open_building_map_stats import (
     footprint_measures,
     grouped_median,
     iter_footprint_batches,
+    list_obm_blocks,
     pixel_layers,
     pixel_summaries,
     plan_quadkey_reads,
+    save_block_layers,
+    write_block_summary,
 )
 
 MODEL_CRS = "ESRI:54034"
@@ -549,3 +555,80 @@ def test_stats_raster_path_validates_method_and_measure(tmp_path: Path) -> None:
         cov_data.open_building_map_stats_raster_path(
             "40", "B-0001X-0001Y", "portion", "perimeter_logsum"
         )
+
+
+def test_save_block_layers_writes_each_layer_nan_off_land(tmp_path: Path) -> None:
+    cov_data = CovariateData(tmp_path)
+    template = rt.RasterArray(
+        np.zeros((2, 2), dtype=np.float32),
+        transform=Affine(40.0, 0.0, 0.0, 0.0, -40.0, 80.0),
+        crs=MODEL_CRS,
+        no_data_value=np.nan,
+    )
+    land = np.array([[True, True], [True, False]])
+    count = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    layers = {"count": count, "area_sum": 10 * count}
+
+    save_block_layers(
+        cov_data, layers, land, template, "40", "B-0001X-0001Y", "portion"
+    )
+
+    assert layers == {}  # each layer is released once written
+    for measure, scale in [("count", 1.0), ("area_sum", 10.0)]:
+        saved = rt.load_raster(
+            cov_data.open_building_map_stats_raster_path(
+                "40", "B-0001X-0001Y", "portion", measure
+            )
+        )
+        np.testing.assert_array_equal(
+            saved.to_numpy(), scale * np.array([[1.0, 2.0], [3.0, np.nan]])
+        )
+        assert saved.transform == template.transform
+
+
+def test_write_block_summary_writes_one_row_per_method(tmp_path: Path) -> None:
+    cov_data = CovariateData(tmp_path)
+    accounting = {
+        "portion": Counter({"buildings": 3, "counted": 5}),
+        "overlap": Counter({"buildings": 3, "counted": 4}),
+    }
+
+    summary = write_block_summary(cov_data, "40", "B-0001X-0001Y", accounting)
+
+    saved = pd.read_parquet(
+        cov_data.open_building_map_stats_summary_path("40", "B-0001X-0001Y")
+    )
+    pd.testing.assert_frame_equal(saved, summary)
+    assert saved.to_dict("records") == [
+        {
+            "resolution": "40",
+            "block_key": "B-0001X-0001Y",
+            "method": "portion",
+            "buildings": 3,
+            "counted": 5,
+        },
+        {
+            "resolution": "40",
+            "block_key": "B-0001X-0001Y",
+            "method": "overlap",
+            "buildings": 3,
+            "counted": 4,
+        },
+    ]
+
+
+def test_list_obm_blocks_keeps_blocks_over_downloaded_tiles(tmp_path: Path) -> None:
+    rcov_data = RawCovariateData(tmp_path)
+    rcov_data.create_open_building_map_root()
+    rcov_data.open_building_map_path("120203").touch()  # only the name is read
+    west, south, east, north = quadkey_bounds("120203")
+    model_frame = gpd.GeoDataFrame(
+        {"block_key": ["B-far", "B-inside"]},
+        geometry=[
+            rectangle(-100.0, 40.0, 1000.0, 1000.0),
+            rectangle((west + east) / 2, (south + north) / 2, 1000.0, 1000.0),
+        ],
+        crs="EPSG:4326",
+    ).to_crs(MODEL_CRS)
+
+    assert list_obm_blocks(rcov_data, model_frame) == ["B-inside"]

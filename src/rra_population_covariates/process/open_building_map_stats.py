@@ -649,7 +649,7 @@ def write_block_summary(
     return summary
 
 
-def open_building_map_stats_main(
+def open_building_map_stats_main(  # pragma: no cover - needs cluster data
     resolution: str,
     block_key: str,
     raw_covariate_dir: str,
@@ -735,7 +735,7 @@ def open_building_map_stats_main(
 @clio.with_input_directory("raw_covariate", pcc.RAW_COVARIATES_ROOT)
 @clio.with_output_directory(pcc.COVARIATES_ROOT)
 @clio.with_progress_bar()
-def open_building_map_stats_task(
+def open_building_map_stats_task(  # pragma: no cover - needs cluster data
     obm_resolution: str,
     obm_block_key: str,
     raw_covariate_dir: str,
@@ -772,7 +772,7 @@ def list_obm_blocks(rcov_data: RawCovariateData, model_frame: Any) -> list[str]:
 @clio.with_input_directory("raw_covariate", pcc.RAW_COVARIATES_ROOT)
 @clio.with_output_directory(pcc.COVARIATES_ROOT)
 @clio.with_queue()
-def open_building_map_stats(
+def open_building_map_stats(  # pragma: no cover - launches jobmon jobs
     obm_resolution: list[str],
     raw_covariate_dir: str,
     output_dir: str,
