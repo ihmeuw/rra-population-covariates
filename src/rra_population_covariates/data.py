@@ -130,6 +130,51 @@ class CovariateData:
         save_raster(raster, path)
 
     @property
+    def open_building_map_stats(self) -> Path:
+        return self._root / "open_building_map_stats" / pcc.OBM_VERSION
+
+    def open_building_map_stats_raster_path(
+        self,
+        resolution: str,
+        block_key: str,
+        measure: str,
+    ) -> Path:
+        if measure not in pcc.OBM_STATS_MEASURES:
+            msg = (
+                f"Unknown measure {measure!r}; expected one of "
+                f"{pcc.OBM_STATS_MEASURES}."
+            )
+            raise ValueError(msg)
+        return (
+            self.open_building_map_stats
+            / f"{resolution}m"
+            / block_key
+            / f"{measure}.tif"
+        )
+
+    def save_open_building_map_stats_raster(
+        self,
+        raster: "rt.RasterArray",
+        resolution: str,
+        block_key: str,
+        measure: str,
+    ) -> None:
+        path = self.open_building_map_stats_raster_path(resolution, block_key, measure)
+        mkdir(path.parent, exist_ok=True, parents=True)
+        save_raster(raster, path)
+
+    def open_building_map_stats_summary_path(
+        self, resolution: str, block_key: str
+    ) -> Path:
+        """Per-block footprint accounting, for checking totals across all blocks."""
+        return (
+            self.open_building_map_stats
+            / f"{resolution}m"
+            / block_key
+            / "summary.parquet"
+        )
+
+    @property
     def overture(self) -> Path:
         return self._root / "overture"
 

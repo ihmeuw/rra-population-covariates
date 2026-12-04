@@ -277,3 +277,64 @@ OBM_HEIGHT_TIME_POINT = "2025q1"
 # reports surface. The affected pixels are those where OBM has footprints and GHSL has
 # nothing, and the per-block count is logged so the total is reportable.
 OBM_ONE_STOREY_HEIGHT_M = 2.5
+
+# ---------------------------------------------------------------------------------
+# Open Building Map building statistics (process/open_building_map_stats.py)
+# ---------------------------------------------------------------------------------
+# Per-pixel statistics of footprint area and perimeter, the OBM analogue of WorldPop's
+# "Gridded maps of building patterns" (Microsoft, BCB). Each building goes whole to
+# the pixel that holds its centroid, so the mean, median and SD describe buildings,
+# not the fragments a pixel-intersect method would produce.
+
+# OBM's source_id coding (OBM data description, section 4.2.1).
+OBM_SOURCES = {0: "osm", 1: "google", 2: "microsoft"}
+
+# OBM drops Google and Microsoft footprints under 6 m2 (Oostwegel et al. 2025) but
+# keeps OSM ones of any size. We apply the same floor to OSM so that all three sources
+# are filtered alike.
+OBM_STATS_MIN_AREA_M2 = 6.0
+
+# Area and perimeter are measured in meters on a local projection about each
+# footprint's own centroid, scaled by the WGS84 ellipsoid's radii of curvature at
+# that latitude: the meridional radius north-south, and the prime-vertical radius
+# times cos(latitude) east-west. The model CRS (ESRI:54034) is equal-area, so it
+# gives area exactly but distorts lengths; the local projection gets both right for
+# building-sized shapes. A single spherical radius instead would bias area and
+# perimeter by up to about 0.5%, by latitude.
+OBM_STATS_WGS84_SEMI_MAJOR_AXIS_M = 6_378_137.0
+OBM_STATS_WGS84_FLATTENING = 1 / 298.257223563
+
+# A block reads each quadkey file it overlaps either whole, front to back, or through
+# the file's R-tree. On the shared filesystem, measured 2026-12-04, a whole read costs
+# about 3.5 s per million footprints in the file. The R-tree costs about 145 s per
+# million footprints it returns, because its reads are random page reads. A whole read
+# is therefore faster once the block covers more than about 2.5% of the quadkey.
+OBM_STATS_FULL_SCAN_MIN_SHARE = 0.025
+
+OBM_STATS_ATTRIBUTES = ["area", "perimeter"]
+
+# The population model averages each feature over neighbourhoods of 100 m to 10 km.
+# A per-pixel mean, median or SD cannot be averaged that way, so we also write
+# additive moments: convolve those and take ratios after. Over n buildings:
+#   - the mean is sum over n;
+#   - the sample SD is the square root of (sumsq - sum^2 / n) / (n - 1);
+#   - the geometric mean is exp of logsum over n. It stands in for the median, which,
+#     unlike the geometric mean, cannot be rebuilt from a neighbourhood's sums;
+#   - the log SD comes from logsum and logsumsq the same way the SD does.
+OBM_STATS_MOMENTS = ["sum", "sumsq", "logsum", "logsumsq"]
+
+# Per-pixel summaries. The SD is the sample SD (ddof=1), matching WorldPop, whose
+# area CV exceeds the population-SD bound in two-building cells (1.407 > 1.0). Like
+# WorldPop, summaries are 0 where a pixel holds no building, and the SD is 0 where it
+# holds one.
+OBM_STATS_SUMMARIES = ["mean", "median", "sd"]
+
+OBM_STATS_MEASURES = [
+    "count",
+    *[f"count_{source}" for source in OBM_SOURCES.values()],
+    *[
+        f"{attribute}_{statistic}"
+        for attribute in OBM_STATS_ATTRIBUTES
+        for statistic in [*OBM_STATS_MOMENTS, *OBM_STATS_SUMMARIES]
+    ],
+]
