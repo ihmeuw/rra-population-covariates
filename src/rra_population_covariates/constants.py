@@ -282,9 +282,17 @@ OBM_ONE_STOREY_HEIGHT_M = 2.5
 # Open Building Map building statistics (process/open_building_map_stats.py)
 # ---------------------------------------------------------------------------------
 # Per-pixel statistics of footprint area and perimeter, the OBM analogue of WorldPop's
-# "Gridded maps of building patterns" (Microsoft, BCB). Each building goes whole to
-# the pixel that holds its centroid, so the mean, median and SD describe buildings,
-# not the fragments a pixel-intersect method would produce.
+# "Gridded maps of building patterns" (Microsoft).
+#
+# Two methods decide what a building adds to each pixel it overlaps:
+#   - portion: the piece of the building inside the pixel, counted as a building of
+#     its own (WorldPop's PIB). The piece's area is its area in the pixel, and its
+#     perimeter is the length of the building's walls inside the pixel; the cut lines
+#     along pixel edges are not walls. Pieces add up to the building's area and
+#     perimeter, but a building split across k pixels counts k times.
+#   - overlap: the whole building, with its full area and perimeter, so it also
+#     counts k times.
+OBM_STATS_METHODS = ["portion", "overlap"]
 
 # OBM's source_id coding (OBM data description, section 4.2.1).
 OBM_SOURCES = {0: "osm", 1: "google", 2: "microsoft"}
@@ -338,3 +346,15 @@ OBM_STATS_MEASURES = [
         for statistic in [*OBM_STATS_MOMENTS, *OBM_STATS_SUMMARIES]
     ],
 ]
+
+# Under the portion method, a pixel inside a building larger than the pixel holds a
+# piece with no wall, so a perimeter of 0, which has no log. That method writes no
+# perimeter log moments.
+OBM_STATS_METHOD_MEASURES = {
+    method: [
+        measure
+        for measure in OBM_STATS_MEASURES
+        if not (method == "portion" and measure.startswith("perimeter_log"))
+    ]
+    for method in OBM_STATS_METHODS
+}

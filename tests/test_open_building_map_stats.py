@@ -13,13 +13,12 @@ from affine import Affine  # type: ignore[import-untyped]
 from rra_population_covariates import constants as pcc
 from rra_population_covariates.data import CovariateData
 from rra_population_covariates.process.open_building_map_stats import (
-    BlockFootprints,
+    BlockGrid,
     FootprintBatch,
+    PixelEntries,
     QuadkeyRead,
-    batch_footprints,
-    block_bounds_degrees,
+    batch_entries,
     block_layers,
-    block_pixel_index,
     footprint_centroids,
     footprint_measures,
     grouped_median,
@@ -35,10 +34,14 @@ TO_DEGREES = pyproj.Transformer.from_crs(MODEL_CRS, "EPSG:4326", always_xy=True)
 GEOD = pyproj.Geod(ellps="WGS84")
 
 # A 10 x 10 block of 100 m pixels with its top-left corner at (0, 1000), and its
-# neighbour to the east.
-BLOCK_TRANSFORM = Affine(100.0, 0.0, 0.0, 0.0, -100.0, 1000.0)
-EAST_TRANSFORM = Affine(100.0, 0.0, 1000.0, 0.0, -100.0, 1000.0)
+# neighbour to the east. Near the equator ESRI:54034 meters are true meters.
 BLOCK_SHAPE = (10, 10)
+GRID = BlockGrid.from_transform(
+    Affine(100.0, 0.0, 0.0, 0.0, -100.0, 1000.0), BLOCK_SHAPE, TO_DEGREES
+)
+EAST_GRID = BlockGrid.from_transform(
+    Affine(100.0, 0.0, 1000.0, 0.0, -100.0, 1000.0), BLOCK_SHAPE, TO_DEGREES
+)
 
 
 def rectangle(
@@ -58,6 +61,13 @@ def square_at(x: float, y: float, side_m: float) -> shapely.Polygon:
     """A square of the given side in meters, centred on model-CRS point (x, y)."""
     lon, lat = TO_DEGREES.transform(x, y)
     return rectangle(lon, lat, side_m, side_m)
+
+
+def polygon_at(xy: list[tuple[float, float]]) -> shapely.Polygon:
+    """A polygon given by model-CRS vertices, in degrees."""
+    x, y = np.array(xy, dtype=float).T
+    lon, lat = TO_DEGREES.transform(x, y)
+    return shapely.Polygon(np.column_stack([lon, lat]))
 
 
 def measure(
@@ -134,27 +144,49 @@ def test_footprint_centroids_are_nan_for_missing_geometry() -> None:
     np.testing.assert_allclose(lat[1], 1.0)
 
 
-def test_block_pixel_index_assigns_shared_edges_to_exactly_one_block() -> None:
-    # The top-left corner, just inside the bottom-right corner, the east edge, the
-    # bottom edge, and nan.
-    x = np.array([0.0, 999.999, 1000.0, 250.0, np.nan])
-    y = np.array([1000.0, 0.001, 550.0, 0.0, 550.0])
+def test_block_grid_edges_follow_model_pixels() -> None:
+    x = np.arange(11) * 100.0
+    y = 1000.0 - np.arange(11) * 100.0
+    lon, _ = TO_DEGREES.transform(x, np.zeros(11))
+    _, lat = TO_DEGREES.transform(np.zeros(11), y)
 
-    block = block_pixel_index(x, y, BLOCK_TRANSFORM, BLOCK_SHAPE)
-    east = block_pixel_index(x, y, EAST_TRANSFORM, BLOCK_SHAPE)
-
-    # x = 1000 is the east neighbour's first column; y = 0 is the next block south.
-    np.testing.assert_array_equal(block, [0, 99, -1, -1, -1])
-    np.testing.assert_array_equal(east, [-1, -1, 4 * 10 + 0, -1, -1])
+    np.testing.assert_allclose(GRID.lon_edges, lon, rtol=1e-12)
+    np.testing.assert_allclose(GRID.lat_edges, lat, rtol=1e-12)
+    np.testing.assert_allclose(GRID.bounds, (lon[0], lat[-1], lon[-1], lat[0]))
+    assert GRID.n_cols == 10  # noqa: PLR2004
 
 
-def test_block_pixel_index_rejects_rotated_transform() -> None:
+def test_block_grid_cell_ranges_stop_short_of_an_edge_they_end_on() -> None:
+    e, n = GRID.lon_edges, GRID.lat_edges
+    bounds = np.array(
+        [
+            [e[2] + 1e-6, n[5] + 1e-6, e[3], n[4]],  # exactly one pixel
+            [e[2] + 1e-6, n[5] + 1e-6, e[4] - 1e-6, n[3] - 1e-6],  # 2 x 2 pixels
+            [e[0] - 1.0, n[10] - 1.0, e[0] + 1e-6, n[10] + 1e-6],  # past the corner
+        ]
+    )
+
+    col0, col1, row0, row1 = GRID.cell_ranges(bounds)
+
+    np.testing.assert_array_equal(col0, [2, 2, -1])
+    np.testing.assert_array_equal(col1, [2, 3, 0])
+    np.testing.assert_array_equal(row0, [4, 3, 9])
+    np.testing.assert_array_equal(row1, [4, 4, 10])
+
+
+def test_block_grid_rejects_rotated_transform() -> None:
     with pytest.raises(ValueError, match="north-up"):
-        block_pixel_index(
-            np.array([0.0]),
-            np.array([0.0]),
-            Affine(100.0, 1.0, 0.0, 0.0, -100.0, 0.0),
-            BLOCK_SHAPE,
+        BlockGrid.from_transform(
+            Affine(100.0, 1.0, 0.0, 0.0, -100.0, 0.0), BLOCK_SHAPE, TO_DEGREES
+        )
+
+
+def test_block_grid_rejects_non_cylindrical_crs() -> None:
+    laea = pyproj.Transformer.from_crs("EPSG:3035", "EPSG:4326", always_xy=True)
+
+    with pytest.raises(ValueError, match="cylindrical"):
+        BlockGrid.from_transform(
+            Affine(1000.0, 0.0, 4.0e6, 0.0, -1000.0, 3.0e6), BLOCK_SHAPE, laea
         )
 
 
@@ -203,9 +235,31 @@ def test_pixel_summaries_zero_for_empty_and_single_building_pixels() -> None:
     np.testing.assert_allclose(summaries["sd"], [0.0, 0.0, 0.0])
 
 
+def test_pixel_summaries_without_logs_accept_zeros() -> None:
+    summaries = pixel_summaries(
+        np.array([0, 0]), np.array([0.0, 4.0]), n_pixels=1, logs=False
+    )
+
+    assert "logsum" not in summaries
+    assert "logsumsq" not in summaries
+    np.testing.assert_allclose(summaries["mean"], [2.0])
+
+
+# Pixels are flat indices row * 10 + col in GRID. Row r spans y from 1000 - 100 (r + 1)
+# to 1000 - 100 r; column c spans x from 100 c to 100 (c + 1).
+L_SHAPE = [
+    (280.0, 720.0),
+    (330.0, 720.0),
+    (330.0, 705.0),
+    (295.0, 705.0),
+    (295.0, 680.0),
+    (280.0, 680.0),
+]
+
+
 def make_footprints() -> gpd.GeoDataFrame:
     rows = [
-        # Three buildings in pixel (row 4, col 2), one from each source.
+        # Three buildings inside pixel 42, one from each source.
         (square_at(250.0, 550.0, 10.0), 0, None),
         (square_at(230.0, 530.0, 20.0), 1, None),
         (square_at(270.0, 570.0, 30.0), 2, None),
@@ -213,10 +267,19 @@ def make_footprints() -> gpd.GeoDataFrame:
         (square_at(255.0, 555.0, 8.0), 0, 123.0),
         # A footprint under the 6 m2 floor: dropped.
         (square_at(240.0, 540.0, 2.0), 0, None),
-        # A wide building straddling a pixel edge, centroid just right of it, in
-        # pixel (row 4, col 5).
+        # 40 x 40 m across the edge between pixels 44 and 45, centroid in 45. Pieces:
+        # 15 x 40 m in 44 (walls 15 + 15 + 40), 25 x 40 m in 45 (walls 25 + 25 + 40).
         (square_at(505.0, 550.0, 40.0), 1, None),
-        # A building in the east neighbour block.
+        # 20 x 20 m over pixels 62, 63, 72 and 73, centroid in 63. Pieces 8 or 12 m on
+        # a side.
+        (square_at(302.0, 302.0, 20.0), 2, None),
+        # An L-shape (1125 m2, perimeter 180 m) whose bounding box covers pixels 22,
+        # 23, 32 and 33 but whose outline misses 33. Centroid in 22.
+        (polygon_at(L_SHAPE), 0, None),
+        # 20 x 20 m across the block's east edge: 7 m of it in pixel 79, 13 m in the
+        # east neighbour's pixel 70, which holds its centroid.
+        (square_at(1003.0, 250.0, 20.0), 1, None),
+        # A building wholly in the east neighbour, in its pixel 45.
         (square_at(1550.0, 550.0, 10.0), 2, None),
     ]
     geometry, source_id, relation_id = zip(*rows, strict=True)
@@ -235,45 +298,92 @@ def as_batch(footprints: gpd.GeoDataFrame) -> FootprintBatch:
     )
 
 
-def test_batch_footprints_keeps_this_blocks_footprints_once() -> None:
-    batch = as_batch(make_footprints())
+def by_pixel(entries: PixelEntries) -> dict[int, list[tuple[float, float]]]:
+    """Each pixel's (area, perimeter) entries, sorted, rounded to 0.1."""
+    out: dict[int, list[tuple[float, float]]] = {}
+    for pixel, area, perimeter in zip(
+        entries.pixel, entries.area, entries.perimeter, strict=True
+    ):
+        out.setdefault(int(pixel), []).append(
+            (round(float(area), 1), round(float(perimeter), 1))
+        )
+    return {pixel: sorted(values) for pixel, values in out.items()}
 
-    kept, accounting = batch_footprints(batch, TO_MODEL, BLOCK_TRANSFORM, BLOCK_SHAPE)
-    east_kept, east_accounting = batch_footprints(
-        batch, TO_MODEL, EAST_TRANSFORM, BLOCK_SHAPE
+
+SMALL_THREE = [(100.0, 40.0), (400.0, 80.0), (900.0, 120.0)]
+L_WHOLE, STRADDLER, SQUARE = (1125.0, 180.0), (1600.0, 160.0), (400.0, 80.0)
+
+
+def test_batch_entries_portion_cuts_buildings_at_pixel_edges() -> None:
+    entries, accounting = batch_entries(as_batch(make_footprints()), GRID)
+
+    assert by_pixel(entries["portion"]) == {
+        22: [(375.0, 50.0)],
+        23: [(450.0, 75.0)],
+        32: [(300.0, 55.0)],
+        42: SMALL_THREE,
+        44: [(600.0, 70.0)],
+        45: [(1000.0, 90.0)],
+        62: [(96.0, 20.0)],
+        63: [(144.0, 24.0)],
+        72: [(64.0, 16.0)],
+        73: [(96.0, 20.0)],
+        79: [(140.0, 34.0)],
+    }
+    # The pieces add up to the buildings' area inside the block.
+    np.testing.assert_allclose(
+        entries["portion"].area.sum(), 1400 + 1125 + 1600 + 400 + 140, rtol=1e-4
     )
+    assert accounting["portion"]["footprints"] == 9  # noqa: PLR2004
+    assert accounting["portion"]["buildings"] == 7  # noqa: PLR2004
+    assert accounting["portion"]["counted"] == 13  # noqa: PLR2004
 
-    assert accounting == {
-        "footprints": 6,
+
+def test_batch_entries_overlap_puts_whole_building_in_every_pixel() -> None:
+    entries, accounting = batch_entries(as_batch(make_footprints()), GRID)
+
+    assert by_pixel(entries["overlap"]) == {
+        22: [L_WHOLE],
+        23: [L_WHOLE],
+        32: [L_WHOLE],
+        42: SMALL_THREE,
+        44: [STRADDLER],
+        45: [STRADDLER],
+        62: [SQUARE],
+        63: [SQUARE],
+        72: [SQUARE],
+        73: [SQUARE],
+        79: [SQUARE],
+    }
+    assert accounting["overlap"] == {
+        "footprints": 9,
         "relation_members": 1,
         "below_min_area": 1,
-        "counted": 4,
-        "counted_osm": 1,
-        "counted_google": 2,
-        "counted_microsoft": 1,
+        "buildings": 7,
+        "counted": 13,
+        "counted_osm": 4,
+        "counted_google": 4,
+        "counted_microsoft": 5,
     }
-    np.testing.assert_array_equal(kept.pixel, [42, 42, 42, 45])
-    np.testing.assert_array_equal(kept.source, [0, 1, 2, 1])
-    np.testing.assert_allclose(kept.area, [100.0, 400.0, 900.0, 1600.0], rtol=1e-4)
-    np.testing.assert_allclose(kept.perimeter, [40.0, 80.0, 120.0, 160.0], rtol=1e-4)
-    assert kept.pixel.dtype == np.int32
-    assert kept.source.dtype == np.int8
-    # The east neighbour counts only its own building.
-    assert east_accounting["footprints"] == 1
-    assert east_accounting["counted_microsoft"] == 1
-    np.testing.assert_array_equal(east_kept.pixel, [4 * 10 + 5])
+    assert accounting["portion"] == accounting["overlap"]
 
 
-def test_block_layers_match_footprints() -> None:
-    kept, _ = batch_footprints(
-        as_batch(make_footprints()), TO_MODEL, BLOCK_TRANSFORM, BLOCK_SHAPE
-    )
+def test_batch_entries_neighbour_takes_its_side_of_the_block_edge() -> None:
+    entries, accounting = batch_entries(as_batch(make_footprints()), EAST_GRID)
 
-    layers = block_layers(kept, BLOCK_SHAPE, band_rows=3)
+    assert by_pixel(entries["portion"]) == {45: [(100.0, 40.0)], 70: [(260.0, 46.0)]}
+    assert by_pixel(entries["overlap"]) == {45: [(100.0, 40.0)], 70: [SQUARE]}
+    assert accounting["portion"]["footprints"] == 2  # noqa: PLR2004
 
-    assert set(layers) == set(pcc.OBM_STATS_MEASURES)
+
+def test_block_layers_match_entries() -> None:
+    entries, _ = batch_entries(as_batch(make_footprints()), GRID)
+
+    layers = block_layers(entries["overlap"], BLOCK_SHAPE, "overlap", band_rows=3)
+
+    assert list(layers) == pcc.OBM_STATS_METHOD_MEASURES["overlap"]
     assert all(layer.dtype == np.float32 for layer in layers.values())
-    assert layers["count"].sum() == 4  # noqa: PLR2004
+    assert layers["count"].sum() == 13  # noqa: PLR2004
     assert layers["count"][4, 2] == 3  # noqa: PLR2004
     for source in pcc.OBM_SOURCES.values():
         assert layers[f"count_{source}"][4, 2] == 1
@@ -297,33 +407,34 @@ def test_block_layers_match_footprints() -> None:
             ],
             rtol=1e-4,
         )
-    np.testing.assert_allclose(layers["area_mean"][4, 5], 1600.0, rtol=1e-4)
-    assert np.count_nonzero(layers["count"]) == 2  # noqa: PLR2004
 
 
-def random_block_footprints(rng: np.random.Generator, n: int) -> BlockFootprints:
-    return BlockFootprints(
-        pixel=rng.integers(0, 10 * 7, size=n).astype(np.int32),
-        source=rng.integers(0, 3, size=n).astype(np.int8),
-        area=rng.lognormal(4.0, 1.0, size=n),
-        perimeter=rng.lognormal(3.5, 0.5, size=n),
+def test_block_layers_portion_has_no_perimeter_logs() -> None:
+    entries, _ = batch_entries(as_batch(make_footprints()), GRID)
+
+    layers = block_layers(entries["portion"], BLOCK_SHAPE, "portion")
+
+    assert list(layers) == pcc.OBM_STATS_METHOD_MEASURES["portion"]
+    assert "perimeter_logsum" not in layers
+    np.testing.assert_allclose(layers["area_sum"][4, 4], 600.0, rtol=1e-4)
+    np.testing.assert_allclose(layers["perimeter_sum"][6, 3], 24.0, rtol=1e-4)
+
+
+def random_entries(rng: np.random.Generator, n: int) -> PixelEntries:
+    return PixelEntries.build(
+        rng.integers(0, 10 * 7, size=n),
+        rng.integers(0, 3, size=n),
+        rng.lognormal(4.0, 1.0, size=n),
+        rng.lognormal(3.5, 0.5, size=n),
     )
 
 
 @pytest.mark.parametrize("band_rows", [1, 3, 4, 10, 512])
 def test_block_layers_do_not_depend_on_band_size(band_rows: int) -> None:
-    rng = np.random.default_rng(7)
-    expected_from = random_block_footprints(rng, 500)
-    expected = pixel_layers(
-        expected_from.pixel,
-        expected_from.source,
-        expected_from.area,
-        expected_from.perimeter,
-        10 * 7,
-    )
+    expected = pixel_layers(random_entries(np.random.default_rng(7), 500), 10 * 7)
 
     layers = block_layers(
-        random_block_footprints(np.random.default_rng(7), 500), (10, 7), band_rows
+        random_entries(np.random.default_rng(7), 500), (10, 7), "overlap", band_rows
     )
 
     for measure_name, values in expected.items():
@@ -332,18 +443,19 @@ def test_block_layers_do_not_depend_on_band_size(band_rows: int) -> None:
         )
 
 
-def test_block_layers_of_no_footprints_are_zero() -> None:
-    layers = block_layers(BlockFootprints.concat([]), BLOCK_SHAPE)
+def test_block_layers_of_no_entries_are_zero() -> None:
+    layers = block_layers(PixelEntries.concat([]), BLOCK_SHAPE, "portion")
 
     assert all(not layer.any() for layer in layers.values())
 
 
-def test_block_footprints_concat_joins_parts_in_order() -> None:
+def test_pixel_entries_concat_joins_parts_in_order() -> None:
     rng = np.random.default_rng(3)
-    first, second = random_block_footprints(rng, 4), random_block_footprints(rng, 2)
+    first, second = random_entries(rng, 4), random_entries(rng, 2)
 
-    joined = BlockFootprints.concat([first, second])
+    joined = PixelEntries.concat([first, second])
 
+    assert len(joined) == 6  # noqa: PLR2004
     np.testing.assert_array_equal(joined.pixel, np.r_[first.pixel, second.pixel])
     np.testing.assert_array_equal(joined.area, np.r_[first.area, second.area])
 
@@ -356,13 +468,14 @@ def test_iter_footprint_batches_reads_whole_file_in_batches(tmp_path: Path) -> N
     path = tmp_path / "building.000000.gpkg"
     write_quadkey(path, make_footprints())
 
-    batches = list(iter_footprint_batches(path, bbox=None, batch_size=3))
+    batches = list(iter_footprint_batches(path, bbox=None, batch_size=4))
 
-    assert [batch.geometry.size for batch in batches] == [3, 3, 1]
+    assert [batch.geometry.size for batch in batches] == [4, 4, 2]
     geometry = np.concatenate([batch.geometry for batch in batches])
     assert shapely.equals(geometry, make_footprints().geometry.to_numpy()).all()
     np.testing.assert_array_equal(
-        np.concatenate([batch.source_id for batch in batches]), [0, 1, 2, 0, 0, 1, 2]
+        np.concatenate([batch.source_id for batch in batches]),
+        make_footprints()["source_id"].to_numpy(),
     )
     assert sum(batch.is_member.sum() for batch in batches) == 1
 
@@ -374,11 +487,11 @@ def test_iter_footprint_batches_reads_bbox_through_rtree(tmp_path: Path) -> None
 
     batches = list(
         iter_footprint_batches(
-            path, bbox=(lon - 0.001, lat - 0.001, lon + 0.001, lat + 0.001)
+            path, bbox=(lon - 0.0005, lat - 0.0005, lon + 0.0005, lat + 0.0005)
         )
     )
 
-    # The five footprints around pixel (4, 2), not the two farther east.
+    # The five footprints around pixel 42, none of the others.
     assert sum(batch.geometry.size for batch in batches) == 5  # noqa: PLR2004
 
 
@@ -388,14 +501,6 @@ def test_iter_footprint_batches_rejects_other_crs(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="EPSG:4326"):
         list(iter_footprint_batches(path, bbox=None))
-
-
-def test_block_bounds_degrees_match_block_corners() -> None:
-    bounds = block_bounds_degrees(BLOCK_TRANSFORM, BLOCK_SHAPE, TO_DEGREES)
-
-    lon0, lat0 = TO_DEGREES.transform(0.0, 0.0)
-    lon1, lat1 = TO_DEGREES.transform(1000.0, 1000.0)
-    np.testing.assert_allclose(bounds, (lon0, lat0, lon1, lat1), rtol=1e-12)
 
 
 def test_plan_quadkey_reads_scans_well_covered_quadkeys_whole() -> None:
@@ -421,17 +526,26 @@ def test_plan_quadkey_reads_scans_well_covered_quadkeys_whole() -> None:
     ]
 
 
-def test_stats_raster_path_validates_measure(tmp_path: Path) -> None:
+def test_stats_raster_path_validates_method_and_measure(tmp_path: Path) -> None:
     cov_data = CovariateData(tmp_path)
 
-    path = cov_data.open_building_map_stats_raster_path("100", "B-0001X-0001Y", "count")
+    path = cov_data.open_building_map_stats_raster_path(
+        "40", "B-0001X-0001Y", "portion", "count"
+    )
 
-    assert path.parts[-5:] == (
+    assert path.parts[-6:] == (
         "open_building_map_stats",
         pcc.OBM_VERSION,
-        "100m",
+        "40m",
         "B-0001X-0001Y",
+        "portion",
         "count.tif",
     )
+    with pytest.raises(ValueError, match="Unknown method"):
+        cov_data.open_building_map_stats_raster_path(
+            "40", "B-0001X-0001Y", "bcb", "count"
+        )
     with pytest.raises(ValueError, match="Unknown measure"):
-        cov_data.open_building_map_stats_raster_path("100", "B-0001X-0001Y", "volume")
+        cov_data.open_building_map_stats_raster_path(
+            "40", "B-0001X-0001Y", "portion", "perimeter_logsum"
+        )
