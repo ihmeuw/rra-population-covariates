@@ -147,6 +147,95 @@ pctask process open_building_map --obm-resolution 100 --obm-block-key B-0007X-00
 
 Validation for the rasterized output lives in [notebooks/2026_08_03_validate_obm_rasters.ipynb](notebooks/2026_08_03_validate_obm_rasters.ipynb), which checks structural completeness, grid alignment against the model template, value domain, area conservation recomputed independently from the vectors, the direction of the mixed-use weights, tile-seam integrity, and agreement between the 100 m and 40 m products.
 
+### Open Building Map — building statistics — [process/open_building_map_stats.py](src/rra_population_covariates/process/open_building_map_stats.py)
+
+**Why.** WorldPop publishes ["Gridded maps of building patterns"](https://hub.worldpop.org/geodata/listing?id=133) (for example the [Algeria PIB layers](https://hub.worldpop.org/geodata/summary?id=68171)): per-pixel building count and footprint area and perimeter statistics, built from Microsoft's ML footprints on a 3 arc-second grid. This step recreates them from Open Building Map at 40 m (and 100 m), on the population model's own grid. OBM already contains the Microsoft footprints, merged with OSM and Google and deduplicated: OSM first, then Google, then Microsoft, each added only where it overlaps nothing already kept. The coverage step above measures *how much* ground is built; this one describes *the buildings*: how many there are, and how big.
+
+**How — two methods.** Each building contributes to every pixel it overlaps. Each method writes its own set of layers:
+
+- **`portion`** (WorldPop's PIB method). The pixel gets the piece of the building inside it, counted as a building of its own. The piece's area is its area inside the pixel. Its perimeter is the length of the building's walls inside the pixel; the cut lines along pixel edges are not walls. So the pieces add up to the building's true area and perimeter. A pixel deep inside a building larger than the pixel gets a piece with no wall (perimeter 0).
+- **`overlap`**. The pixel gets the whole building, with its full area and perimeter.
+
+Under both, a building split across *k* pixels counts *k* times. So `count` is the same under both methods: the number of buildings that overlap the pixel.
+
+WorldPop's PIB perimeter includes the cut lines, so a 40 × 40 m building split 15 m / 25 m gets 110 m and 130 m there, against our 70 m and 90 m (true total 160 m). This was verified on 131 Yerevan buildings that span two WorldPop cells: their area, count, mean and density match the piece definitions here exactly, and their length matches the piece's full outline.
+
+**How — measurement.** Area and perimeter are measured in metres on a local projection centred on each footprint's own centroid, scaled by the WGS84 ellipsoid's radii of curvature at that latitude.
+
+- **Why not `ESRI:54034`.** It is equal-area, so it gets area right, but it distorts lengths: it stretches east-west and squashes north-south. That inflates perimeters by 4–7% at 40° N, depending on the building's orientation, and by 25–45% at 60° N. The local projection gets both area and perimeter right for building-sized shapes.
+- **Accuracy.** On 7,600 Yerevan footprints it matches geodesic area and perimeter to within 2e-5 (median 1e-7). A single spherical Earth radius would instead bias both by up to about 0.5%, depending on latitude.
+- **Same as WorldPop.** WorldPop also measures footprints geodesically. On 2,571 Yerevan pixels holding one Microsoft building in both datasets, a whole building's area and perimeter here match WorldPop's to within 1e-5.
+- **Cutting at pixel edges.** Pixel edges in `ESRI:54034` are meridians and parallels, so buildings are cut along them in degrees, then each piece is measured in metres like a whole building.
+- **Courtyards.** Perimeters include courtyard boundaries.
+
+**How — reading.** Each block reads every OBM quadkey file it overlaps once, front to back, in batches of 250,000, and keeps the footprints that overlap the block. The coverage step instead reads tile by tile through each file's R-tree, which on the shared filesystem means random page reads. Measured there, a full read takes about 3.5 s per million footprints, against 145 s per million through the R-tree. A quadkey the block barely overlaps, under 2.5% of its area (`OBM_STATS_FULL_SCAN_MIN_SHARE`), is still read through its R-tree.
+
+Measured times and peak memory:
+
+| block | buildings | building-pixel pairs | time | peak memory |
+|---|---|---|---|---|
+| Yerevan, 40 m (`B-0076X-0006Y`) | 3.27M | 6.0M | 8 min | 7.3 GB |
+| densest 40 m block (`B-0091X-0011Y`, Bangladesh) | 44.1M | 64.4M | 51 min | 9.8 GB |
+
+Most of the time goes on cutting buildings along pixel edges. Jobs request 20 GB and 3 hours.
+
+**Which footprints count.**
+
+- **OSM relations.** OBM keeps a building relation's outline (negative `id`) and its member ways (non-null `relation_id`) as separate rows. Members are dropped, so the building is counted by its outline only. Rare: 82 of 9.3M OSM rows on the Kigali tile.
+- **Minimum size.** OBM already drops Google and Microsoft footprints under 6 m² but keeps OSM ones of any size. `OBM_STATS_MIN_AREA_M2` applies the same 6 m² floor to OSM, judged on the whole building rather than the piece.
+- **Block edges.** A building crossing a block edge is cut there like at any pixel edge. Each block fills only its own pixels, so nothing is counted in two blocks.
+
+**Layers.** One GeoTIFF per method and measure per block. For both methods:
+
+| measure | `portion` | `overlap` | additive? |
+|---|---|---|---|
+| `count` | buildings overlapping the pixel (one per piece) | the same | yes |
+| `count_osm`, `count_google`, `count_microsoft` | `count` by OBM source; they sum to `count` | the same | yes |
+| `area_sum` | total footprint area inside the pixel (m²) | total area of the whole buildings | yes |
+| `area_mean`, `area_median`, `area_sd` | of the pieces' areas | of the whole buildings' areas | no |
+| `area_sumsq`, `area_logsum`, `area_logsumsq` | Σa², Σ ln a, Σ (ln a)² of the pieces | the same of the whole buildings | yes |
+| `perimeter_sum` | total wall length inside the pixel (m) | total perimeter of the whole buildings | yes |
+| `perimeter_mean`, `perimeter_median`, `perimeter_sd` | of the pieces' walls | of the whole buildings' perimeters | no |
+| `perimeter_sumsq` | Σp² of the pieces' walls | the same of the whole buildings | yes |
+| `perimeter_logsum`, `perimeter_logsumsq` | not written: a piece can have no wall, and 0 has no log | Σ ln p, Σ (ln p)² | yes |
+
+Notes on the layers:
+
+- **Average footprint.** `area_mean` is `area_sum` / `count`. Under `portion`, `area_sum` / pixel area is the built-up fraction, so `area_mean` is the same as that density × pixel area / count.
+- **Zeros and `nan`.** As in WorldPop, the summaries are `0` where a pixel has no building and the SD is `0` where it has one; `count` tells those apart. `nan` means outside the modeled land area, as in every other feature.
+- **SD.** The SD is the sample SD (ddof = 1), matching WorldPop.
+- **Size by source.** Sources differ in footprint size (OSM median 153 m² vs Microsoft 76 m² around Armenia), so the per-source counts show where the source mix moves the other layers.
+
+**Neighbourhood averages.** The population model averages each feature over neighbourhoods of 100 m to 10 km. The per-pixel mean, median and SD must not be averaged that way: a pixel with one building would weigh as much as one with fifty, and empty pixels would drag the result to zero. Average the additive layers instead and take ratios afterwards. Over a neighbourhood with summed `count` n:
+
+- mean = `sum` / n
+- sample SD = √((`sumsq` − `sum`² / n) / (n − 1))
+- geometric mean = exp(`logsum` / n), the stand-in for the median, which cannot be rebuilt from sums
+- log SD = from `logsum` and `logsumsq`, the same way as the SD
+
+Both methods count a building once in every pixel it overlaps, so a neighbourhood's summed `count` counts split buildings more than once. Under `overlap` the area and perimeter sums repeat the whole building each time too. Under `portion` they don't: `area_sum` and `perimeter_sum` add up to the true totals.
+
+**Accounting.** Each block also writes `summary.parquet`, with one row per method:
+
+- `footprints`: footprints overlapping the block.
+- `relation_members` and `below_min_area`: how many each rule dropped.
+- `buildings`: buildings that reached at least one of the block's pixels.
+- `counted`: entries written (pieces, or building-pixel pairs), in total and by source.
+- `counted_off_land`: entries that landed outside the land mask.
+
+The two methods write the same entries, so their rows match.
+
+**Output:** `…/02-processed-data/covariates/open_building_map_stats/<version>/<resolution>m/<block_key>/<method>/<measure>.tif`, plus `<block_key>/summary.parquet`. float32, `nodata=nan`, `ESRI:54034`, on the same grid and land mask as the coverage rasters.
+
+**Run:**
+
+```sh
+# Fan out one job per (resolution, block) via jobmon; both resolutions by default
+pcrun process open_building_map_stats --obm-resolution 40 --queue all.q
+# One block (debugging / re-runs)
+pctask process open_building_map_stats --obm-resolution 40 --obm-block-key B-0076X-0006Y --progress-bar
+```
+
 ## Development
 
 * Clone this repository

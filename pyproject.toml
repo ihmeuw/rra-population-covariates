@@ -125,6 +125,17 @@ addopts = """\
     --no-cov-on-fail \
 """
 
+[tool.coverage.run]
+# Pipeline code that predates the test suite and only runs against the cluster
+# file system or the network. Delete an entry once the module has tests.
+omit = [
+    "*/rra_population_covariates/cli.py",
+    "*/rra_population_covariates/extract/*",
+    "*/rra_population_covariates/process/open_building_map.py",
+    "*/rra_population_covariates/process/overture_roads.py",
+    "*/rra_population_covariates/process/overture_water.py",
+]
+
 [tool.coverage.report]
 fail_under = 100
 exclude_lines = [
