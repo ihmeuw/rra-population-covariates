@@ -126,7 +126,10 @@ addopts = """\
 """
 
 [tool.coverage.report]
-fail_under = 100
+# The old 100% gate only passed because no test imported the package, so
+# nothing under src/ was measured. This floor sits just under the real total
+# (63% with the OBM stats tests); raise it as coverage grows.
+fail_under = 60
 exclude_lines = [
     'if TYPE_CHECKING:',
     'pragma: no cover'
